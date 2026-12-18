@@ -638,48 +638,40 @@ class Function:
             if not warp._src.codegen.func_match_args(f, arg_types, kwarg_types):
                 continue
 
-            acceptable_arg_num = len(f.input_types) - len(f.defaults) <= len(arg_types) <= len(f.input_types)
-            if not acceptable_arg_num:
-                continue
+            bound_arg_types = f.signature.bind(*arg_types, **kwarg_types).arguments
 
             # try to match the given types to the function template types
-            template_types = list(f.input_types.values())
+            overload_annotations = {}
             args_matched = True
 
-            for i in range(len(arg_types)):
-                # Function annotations stay type-erased here because
-                # specialization handles the concrete function target.
-                if warp._src.types.is_warp_function_annotation(template_types[i]) and isinstance(
-                    arg_types[i], Function
-                ):
-                    continue
+            for name, template_type in f.input_types.items():
+                if name in bound_arg_types:
+                    arg_type = bound_arg_types[name]
+                    # Function annotations stay type-erased here because
+                    # specialization handles the concrete function target.
+                    if warp._src.types.is_warp_function_annotation(template_type) and isinstance(arg_type, Function):
+                        overload_annotations[name] = template_type
+                        continue
 
-                if not warp._src.types.type_matches_template(arg_types[i], template_types[i]):
+                    if not warp._src.types.type_matches_template(arg_type, template_type):
+                        args_matched = False
+                        break
+
+                    overload_annotations[name] = arg_type
+                elif name in f.defaults:
+                    default_type = warp._src.types.strip_reference(warp._src.codegen.get_arg_type(f.defaults[name]))
+                    if warp._src.types.is_warp_function_annotation(template_type) and isinstance(
+                        default_type, Function
+                    ):
+                        overload_annotations[name] = template_type
+                    else:
+                        overload_annotations[name] = default_type
+                else:
                     args_matched = False
                     break
 
             if args_matched:
                 # instantiate this function with the specified argument types
-
-                arg_names = f.input_types.keys()
-                overload_annotations = {}
-                for name, arg_type, template_type in zip(arg_names, arg_types, template_types, strict=False):
-                    if warp._src.types.is_warp_function_annotation(template_type) and isinstance(arg_type, Function):
-                        overload_annotations[name] = template_type
-                    else:
-                        overload_annotations[name] = arg_type
-
-                # add defaults
-                for k, d in f.defaults.items():
-                    if k not in overload_annotations:
-                        template_type = f.input_types[k]
-                        default_type = warp._src.types.strip_reference(warp._src.codegen.get_arg_type(d))
-                        if warp._src.types.is_warp_function_annotation(template_type) and isinstance(
-                            default_type, Function
-                        ):
-                            overload_annotations[k] = template_type
-                        else:
-                            overload_annotations[k] = default_type
 
                 ovl = shallowcopy(f)
                 ovl.adj = warp._src.codegen.Adjoint(f.func, overload_annotations, source=f.adj.source)

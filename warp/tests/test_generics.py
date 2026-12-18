@@ -684,6 +684,149 @@ def test_annotations_kernel():
     wp.expect_eq(mat_scalar_annotation_func(mf64), wp.float64(10))
 
 
+@wp.func
+def kwarg_twice(x: Any):
+    return x + x
+
+
+@wp.func
+def kwarg_combine(a: Any, b: Any, c: Any):
+    return a * type(a)(100) + b * type(b)(10) + c
+
+
+@wp.func
+def kwarg_scale_add(x: Any, scale: Any = 2.0, offset: Any = 1.0):
+    return x * scale + offset
+
+
+@wp.func
+def kwarg_default_first(a: Any = 1, b: Any = 2.0):
+    return a + b
+
+
+@wp.func
+def kwarg_vec_dot(v: wp.types.vector(Any, wp.Float), scale: wp.Float):
+    return wp.dot(v, v) * scale
+
+
+@wp.func
+def kwarg_mat_trace(m: wp.types.matrix((Any, Any), wp.Float), scale: wp.Float):
+    return wp.trace(m) * scale
+
+
+@wp.func
+def kwarg_array_first(arr: wp.array[Any], idx: int):
+    return arr[idx]
+
+
+@wp.func
+def kwarg_helper_double(x: float):
+    return x * 2.0
+
+
+@wp.func
+def kwarg_apply_func(fn: wp.Function, x: Any):
+    return fn(x)
+
+
+@wp.func
+def kwarg_overloaded_generic(v: wp.types.vector(Any, float)):
+    return v[0] + v[1]
+
+
+@wp.func
+def kwarg_overloaded_generic(m: wp.types.matrix((Any, Any), float)):
+    return m[0, 0] + m[1, 1]
+
+
+@wp.func
+def kwarg_tile_twice(t: wp.tile[float]):
+    return t + t
+
+
+@wp.kernel
+def test_generic_func_kwargs_kernel(arr_f32: wp.array[float]):
+    # Pure keyword call without any prior positional instantiation
+    wp.expect_eq(kwarg_twice(x=2.0), 4.0)
+    wp.expect_eq(kwarg_twice(x=wp.vec2(1.0, 2.0)), wp.vec2(2.0, 4.0))
+
+    # Reversed-order and mixed positional/keyword calls + reuse with positional call
+    wp.expect_eq(kwarg_combine(c=3.0, a=1.0, b=2.0), 123.0)
+    wp.expect_eq(kwarg_combine(1.0, c=3.0, b=2.0), 123.0)
+    wp.expect_eq(kwarg_combine(1.0, 2.0, 3.0), 123.0)
+
+    # Defaults: omitted defaults, skipped middle default, and type-changing keyword overrides
+    wp.expect_eq(kwarg_scale_add(x=3.0), 7.0)
+    wp.expect_eq(kwarg_scale_add(3.0, offset=10.0), 16.0)
+    wp.expect_eq(kwarg_scale_add(wp.float64(3.0), scale=wp.float64(4.0), offset=wp.float64(5.0)), wp.float64(17.0))
+    wp.expect_eq(kwarg_scale_add(x=wp.vec2(1.0, 2.0), scale=3.0, offset=wp.vec2(4.0, 5.0)), wp.vec2(7.0, 11.0))
+    wp.expect_eq(kwarg_default_first(b=3), 4)
+    wp.expect_eq(kwarg_default_first(1, 3), 4)
+
+    # Non-Any generic parameter types and wp.Function parameters
+    wp.expect_eq(kwarg_vec_dot(scale=wp.float64(2.0), v=wp.vec3d(1.0, 2.0, 3.0)), wp.float64(28.0))
+    wp.expect_eq(kwarg_mat_trace(scale=wp.float64(2.0), m=wp.mat22d(1.0, 2.0, 3.0, 4.0)), wp.float64(10.0))
+    wp.expect_eq(kwarg_array_first(idx=1, arr=arr_f32), 5.0)
+    wp.expect_eq(kwarg_apply_func(x=3.0, fn=kwarg_helper_double), 6.0)
+
+    # Overloaded generic templates disambiguated by keyword name and type
+    wp.expect_eq(kwarg_overloaded_generic(v=wp.vec2(2.0, 3.0)), 5.0)
+    wp.expect_eq(kwarg_overloaded_generic(m=wp.mat22(1.0, 2.0, 3.0, 4.0)), 5.0)
+
+
+@wp.kernel
+def test_generic_func_kwargs_tile_kernel(out: wp.array[float]):
+    t = wp.tile_ones(dtype=float, shape=4)
+    r = kwarg_tile_twice(t=t)
+    wp.tile_store(out, r)
+
+
+@wp.kernel
+def test_generic_func_kwargs_grad_kernel(a: wp.array[float], b: wp.array[float], out: wp.array[float]):
+    i = wp.tid()
+    out[i] = kwarg_scale_add(offset=b[i], x=a[i], scale=3.0)
+
+
+def test_generic_func_kwargs(test, device):
+    arr_f32 = wp.array([2.0, 5.0], dtype=float, device=device)
+    wp.launch(test_generic_func_kwargs_kernel, dim=1, inputs=[arr_f32], device=device)
+
+    out_tile = wp.zeros(4, dtype=float, device=device)
+    wp.launch_tiled(test_generic_func_kwargs_tile_kernel, dim=1, inputs=[out_tile], block_dim=32, device=device)
+    np.testing.assert_allclose(out_tile.numpy(), np.full(4, 2.0))
+
+    # Verify backward pass with out-of-order keyword arguments
+    a = wp.array([4.0], dtype=float, device=device, requires_grad=True)
+    b = wp.array([7.0], dtype=float, device=device, requires_grad=True)
+    out = wp.zeros(1, dtype=float, device=device, requires_grad=True)
+    tape = wp.Tape()
+    with tape:
+        wp.launch(test_generic_func_kwargs_grad_kernel, dim=1, inputs=[a, b], outputs=[out], device=device)
+    tape.backward(loss=out)
+    np.testing.assert_allclose(out.numpy(), [19.0])
+    np.testing.assert_allclose(a.grad.numpy(), [3.0])
+    np.testing.assert_allclose(b.grad.numpy(), [1.0])
+
+
+def test_generic_func_kwargs_errors(test, device):
+    @wp.kernel(module="unique")
+    def unknown_kwarg_kernel(out: wp.array[float]):
+        out[0] = kwarg_twice(y=2.0)
+
+    @wp.kernel(module="unique")
+    def duplicate_arg_kernel(out: wp.array[float]):
+        out[0] = kwarg_twice(2.0, x=3.0)
+
+    @wp.kernel(module="unique")
+    def mismatched_type_kernel(out: wp.array[float]):
+        out[0] = kwarg_vec_dot(v=1.0, scale=2.0)
+
+    out = wp.zeros(1, dtype=float, device=device)
+    for kernel in (unknown_kwarg_kernel, duplicate_arg_kernel, mismatched_type_kernel):
+        with test.assertRaisesRegex(wp._src.codegen.WarpCodegenError, r"Couldn't find function overload"):
+            wp.launch(kernel, dim=1, outputs=[out], device=device)
+
+
 class TestGenerics(unittest.TestCase):
     pass
 
@@ -782,6 +925,8 @@ add_kernel_test(
 add_function_test(TestGenerics, "test_type_operator_misspell", test_type_operator_misspell, devices=devices)
 add_function_test(TestGenerics, "test_type_attribute_error", test_type_attribute_error, devices=devices)
 add_kernel_test(TestGenerics, name="test_annotations_kernel", kernel=test_annotations_kernel, dim=1, devices=devices)
+add_function_test(TestGenerics, "test_generic_func_kwargs", test_generic_func_kwargs, devices=devices)
+add_function_test(TestGenerics, "test_generic_func_kwargs_errors", test_generic_func_kwargs_errors, devices=devices)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
